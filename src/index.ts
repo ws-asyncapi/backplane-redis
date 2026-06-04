@@ -1,5 +1,5 @@
 import { Redis, type RedisOptions } from "ioredis";
-import type { Backplane, BackplaneMessage } from "ws-asyncapi";
+import type { Backplane, BackplaneMessage, SessionState } from "ws-asyncapi";
 
 export interface RedisBackplaneOptions {
     /** redis connection url, e.g. "redis://localhost:6379" */
@@ -8,6 +8,17 @@ export interface RedisBackplaneOptions {
     redisOptions?: RedisOptions;
     /** key prefix for all backplane keys/channels (default: "wsaa") */
     prefix?: string;
+    /**
+     * Enable connection-state-recovery (cluster-wide). Adds one `INCR` per
+     * published event (to mint a globally-monotonic offset) and keeps a bounded
+     * replay log + per-session room snapshots in Redis. Off by default.
+     */
+    recovery?: {
+        /** max events retained in the replay log (default: 10_000) */
+        bufferSize?: number;
+        /** how long a disconnected session is recoverable, ms (default: 120_000) */
+        sessionTTL?: number;
+    };
 }
 
 interface Envelope {
@@ -40,6 +51,10 @@ export class RedisBackplane implements Backplane {
     #channel: string;
     #handler?: (message: BackplaneMessage) => void;
 
+    // recovery (only wired up when `options.recovery` is set)
+    #bufferSize = 0;
+    #sessionTTL = 0;
+
     constructor(options: RedisBackplaneOptions = {}) {
         const make = () =>
             options.url
@@ -49,7 +64,34 @@ export class RedisBackplane implements Backplane {
         this.#sub = make();
         this.#prefix = options.prefix ?? "wsaa";
         this.#channel = `${this.#prefix}:msg`;
+
+        if (options.recovery) {
+            this.#bufferSize = options.recovery.bufferSize ?? 10_000;
+            this.#sessionTTL = options.recovery.sessionTTL ?? 120_000;
+            // Define the optional capability methods only when recovery is on,
+            // so the adapter's `if (backplane.assignOffset)` feature-detect
+            // correctly reports recovery as unavailable otherwise.
+            this.assignOffset = () => this.#pub.incr(this.#seqKey());
+            this.replaySince = (offset, topics) =>
+                this.#replaySince(offset, topics);
+            this.saveSession = (sessionId, state) =>
+                this.#saveSession(sessionId, state);
+            this.loadSession = (sessionId) => this.#loadSession(sessionId);
+            this.dropSession = async (sessionId) => {
+                await this.#pub.del(this.#sessKey(sessionId));
+            };
+        }
     }
+
+    // assigned in the constructor when recovery is enabled
+    assignOffset?: () => Promise<number>;
+    replaySince?: (
+        offset: number | string,
+        topics: string[],
+    ) => Promise<BackplaneMessage[]>;
+    saveSession?: (sessionId: string, state: SessionState) => Promise<void>;
+    loadSession?: (sessionId: string) => Promise<SessionState | null>;
+    dropSession?: (sessionId: string) => Promise<void>;
 
     onMessage(handler: (message: BackplaneMessage) => void): void {
         this.#handler = handler;
@@ -70,7 +112,11 @@ export class RedisBackplane implements Backplane {
         });
     }
 
-    async publish(topic: string, payload: string | Uint8Array): Promise<void> {
+    async publish(
+        topic: string,
+        payload: string | Uint8Array,
+        offset?: number | string,
+    ): Promise<void> {
         const binary = typeof payload !== "string";
         const env: Envelope = {
             t: topic,
@@ -80,7 +126,64 @@ export class RedisBackplane implements Backplane {
                 ? Buffer.from(payload as Uint8Array).toString("base64")
                 : (payload as string),
         };
-        await this.#pub.publish(this.#channel, JSON.stringify(env));
+        const serialized = JSON.stringify(env);
+        // fan out live to every node…
+        await this.#pub.publish(this.#channel, serialized);
+        // …and append to the bounded replay log for recovery (if enabled)
+        if (this.#bufferSize > 0 && offset !== undefined) {
+            const logEnv = JSON.stringify({ ...env, x: offset });
+            await this.#pub
+                .multi()
+                .zadd(this.#logKey(), Number(offset), logEnv)
+                .zremrangebyrank(this.#logKey(), 0, -this.#bufferSize - 1)
+                .exec();
+        }
+    }
+
+    async #replaySince(
+        offset: number | string,
+        topics: string[],
+    ): Promise<BackplaneMessage[]> {
+        const wanted = new Set(topics);
+        const raws = await this.#pub.zrangebyscore(
+            this.#logKey(),
+            `(${Number(offset)}`,
+            "+inf",
+        );
+        const out: BackplaneMessage[] = [];
+        for (const raw of raws) {
+            let env: Envelope & { x?: number | string };
+            try {
+                env = JSON.parse(raw);
+            } catch {
+                continue;
+            }
+            if (!wanted.has(env.t)) continue;
+            const payload: string | Uint8Array = env.b
+                ? new Uint8Array(Buffer.from(env.p, "base64"))
+                : env.p;
+            out.push({ topic: env.t, payload, origin: env.o, offset: env.x });
+        }
+        return out;
+    }
+
+    async #saveSession(sessionId: string, state: SessionState): Promise<void> {
+        await this.#pub.set(
+            this.#sessKey(sessionId),
+            JSON.stringify(state),
+            "PX",
+            this.#sessionTTL,
+        );
+    }
+
+    async #loadSession(sessionId: string): Promise<SessionState | null> {
+        const raw = await this.#pub.get(this.#sessKey(sessionId));
+        if (!raw) return null;
+        try {
+            return JSON.parse(raw) as SessionState;
+        } catch {
+            return null;
+        }
     }
 
     async addToRoom(topic: string, socketId: string): Promise<void> {
@@ -126,5 +229,14 @@ export class RedisBackplane implements Backplane {
     }
     #sockKey(socketId: string) {
         return `${this.#prefix}:sock:${socketId}`;
+    }
+    #seqKey() {
+        return `${this.#prefix}:seq`;
+    }
+    #logKey() {
+        return `${this.#prefix}:log`;
+    }
+    #sessKey(sessionId: string) {
+        return `${this.#prefix}:sess:${sessionId}`;
     }
 }
