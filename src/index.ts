@@ -30,6 +30,8 @@ interface Envelope {
     b: boolean;
     /** payload (utf-8 string, or base64 when binary) */
     p: string;
+    /** socket ids to skip on delivery (exclusion) */
+    e?: string[];
 }
 
 /**
@@ -108,7 +110,12 @@ export class RedisBackplane implements Backplane {
             const payload: string | Uint8Array = env.b
                 ? new Uint8Array(Buffer.from(env.p, "base64"))
                 : env.p;
-            this.#handler({ topic: env.t, payload, origin: env.o });
+            this.#handler({
+                topic: env.t,
+                payload,
+                origin: env.o,
+                except: env.e,
+            });
         });
     }
 
@@ -116,6 +123,7 @@ export class RedisBackplane implements Backplane {
         topic: string,
         payload: string | Uint8Array,
         offset?: number | string,
+        except?: string[],
     ): Promise<void> {
         const binary = typeof payload !== "string";
         const env: Envelope = {
@@ -125,6 +133,7 @@ export class RedisBackplane implements Backplane {
             p: binary
                 ? Buffer.from(payload as Uint8Array).toString("base64")
                 : (payload as string),
+            e: except,
         };
         const serialized = JSON.stringify(env);
         // fan out live to every node…
