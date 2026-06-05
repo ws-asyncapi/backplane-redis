@@ -19,6 +19,11 @@ export interface RedisBackplaneOptions {
         /** how long a disconnected session is recoverable, ms (default: 120_000) */
         sessionTTL?: number;
     };
+    /**
+     * Sliding TTL (ms) for a room's `.history` buffer, refreshed on each append,
+     * so inactive rooms' backlogs expire instead of leaking keys (default: 1h).
+     */
+    historyTTL?: number;
 }
 
 interface Envelope {
@@ -57,6 +62,11 @@ export class RedisBackplane implements Backplane {
     #bufferSize = 0;
     #sessionTTL = 0;
 
+    // history: retained event names (name -> keep), max keep, sliding key TTL
+    #historyEvents = new Map<string, number>();
+    #historyCap = 0;
+    #historyTTL: number;
+
     constructor(options: RedisBackplaneOptions = {}) {
         const make = () =>
             options.url
@@ -66,6 +76,7 @@ export class RedisBackplane implements Backplane {
         this.#sub = make();
         this.#prefix = options.prefix ?? "wsaa";
         this.#channel = `${this.#prefix}:msg`;
+        this.#historyTTL = options.historyTTL ?? 3_600_000;
 
         if (options.recovery) {
             this.#bufferSize = options.recovery.bufferSize ?? 10_000;
@@ -220,6 +231,77 @@ export class RedisBackplane implements Backplane {
         await pipeline.exec();
     }
 
+    // --- presence (cluster-wide roster snapshot, in a Redis hash per room) ----
+
+    async setPresence(
+        room: string,
+        socketId: string,
+        state: unknown,
+    ): Promise<void> {
+        await this.#pub.hset(
+            this.#presKey(room),
+            socketId,
+            JSON.stringify(state),
+        );
+    }
+
+    async clearPresence(room: string, socketId: string): Promise<void> {
+        await this.#pub.hdel(this.#presKey(room), socketId);
+    }
+
+    async getPresence(room: string): Promise<Record<string, unknown>> {
+        const raw = await this.#pub.hgetall(this.#presKey(room));
+        const out: Record<string, unknown> = {};
+        for (const [id, value] of Object.entries(raw)) {
+            try {
+                out[id] = JSON.parse(value);
+            } catch {}
+        }
+        return out;
+    }
+
+    // --- per-room history (cluster-wide ring, in a Redis list per room) -------
+
+    configureHistory(events: Record<string, number>): void {
+        for (const [event, keep] of Object.entries(events)) {
+            this.#historyEvents.set(event, keep);
+            if (keep > this.#historyCap) this.#historyCap = keep;
+        }
+    }
+
+    async appendHistory(
+        topic: string,
+        event: string,
+        data: unknown,
+    ): Promise<void> {
+        if (!this.#historyEvents.has(event)) return;
+        const key = this.#histKey(topic);
+        await this.#pub
+            .multi()
+            .rpush(key, JSON.stringify({ event, data }))
+            .ltrim(key, -this.#historyCap, -1)
+            .pexpire(key, this.#historyTTL)
+            .exec();
+    }
+
+    async getHistory(
+        topic: string,
+        limit?: number,
+    ): Promise<Array<{ event: string; data: unknown }>> {
+        const raws = await this.#pub.lrange(
+            this.#histKey(topic),
+            limit != null ? -limit : 0,
+            -1,
+        );
+        const out: Array<{ event: string; data: unknown }> = [];
+        for (const raw of raws) {
+            try {
+                out.push(JSON.parse(raw) as { event: string; data: unknown });
+            } catch {}
+        }
+        return out;
+    }
+
     async roomMembers(topic: string): Promise<string[]> {
         return this.#pub.smembers(this.#roomKey(topic));
     }
@@ -247,5 +329,11 @@ export class RedisBackplane implements Backplane {
     }
     #sessKey(sessionId: string) {
         return `${this.#prefix}:sess:${sessionId}`;
+    }
+    #presKey(room: string) {
+        return `${this.#prefix}:pres:${room}`;
+    }
+    #histKey(room: string) {
+        return `${this.#prefix}:hist:${room}`;
     }
 }
