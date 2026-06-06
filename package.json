@@ -1,0 +1,38 @@
+{
+    "name": "@ws-asyncapi/backplane-redis",
+    "version": "0.1.0",
+    "description": "Redis Pub/Sub backplane for ws-asyncapi horizontal scaling",
+    "license": "MIT",
+    "type": "module",
+    "author": {
+        "url": "https://github.com/kravetsone",
+        "name": "kravets"
+    },
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/ws-asyncapi/backplane-redis.git"
+    },
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "import": "./dist/index.js",
+            "require": "./dist/index.cjs"
+        }
+    },
+    "files": ["dist"],
+    "scripts": {
+        "prepublishOnly": "bunx pkgroll"
+    },
+    "dependencies": {
+        "ioredis": "^5.4.0"
+    },
+    "peerDependencies": {
+        "ws-asyncapi": "^0.1.0"
+    },
+    "devDependencies": {
+        "@biomejs/biome": "^1.9.4",
+        "@types/bun": "latest",
+        "pkgroll": "^2.11.2",
+        "ws-asyncapi": "^0.1.0"
+    }
+}
